@@ -15,6 +15,7 @@
   const HIDDEN_LOCK_MS = 60 * 1000;
   const CLIPBOARD_CLEAR_MS = 30 * 1000;
   const BACKUP_REMIND_DAYS = 30;
+  const APP_VERSION = '3';
 
   const enc = new TextEncoder();
   const dec = new TextDecoder();
@@ -53,6 +54,7 @@
     genShowHistory: false,
     lastActivity: Date.now(),
     hiddenAt: null,
+    upd: { status: 'idle', approved: null, available: null },
   };
 
   /* ================= アイコン ================= */
@@ -595,6 +597,8 @@
           ${row('changepw', 'key', 'マスターパスワードを変更', '')}
           ${row('lock', 'lock', '今すぐロック', '5分操作なし／1分以上離れると自動でロック')}
         </ul>
+        <p class="section-label">アプリの更新</p>
+        ${updateCard()}
         <p class="section-label">この端末</p>
         <div class="card info-card">
           <div class="info-row"><span>保存件数</span><strong>${state.entries.length}件</strong></div>
@@ -787,6 +791,58 @@
     Object.assign(state, { view: 'main', tab: tab || state.tab, confirmDelete: false, confirmCat: null, draft: null });
     render();
     window.scrollTo(0, 0);
+  }
+
+
+  /* ================= 手動更新 ================= */
+  function updateCard() {
+    const u = state.upd;
+    const cur = u.approved || APP_VERSION;
+    let msg = '';
+    let btn = `<button class="secondary" data-action="check-update">更新を確認</button>`;
+    if (u.status === 'checking') { msg = '確認しています…'; btn = '<button class="secondary" disabled>確認中…</button>'; }
+    else if (u.status === 'latest') msg = 'これが最新の版です。';
+    else if (u.status === 'available') {
+      msg = `新しい版（v${esc(u.available)}）を取り込み済みです。「更新する」を押すまで、今の版のまま動きます。`;
+      btn = `<button class="primary" data-action="apply-update">v${esc(u.available)}に更新する</button>`;
+    } else if (u.status === 'unsupported') msg = 'このブラウザでは更新の管理（オフライン機能）が使えません。開くたびに最新の版が読み込まれます。';
+    else if (u.status === 'error') msg = '確認できませんでした。ネットにつながっているか確かめて、もう一度お試しください。';
+    else if (u.status === 'applying') { msg = '更新しています…'; btn = ''; }
+    return `<div class="card stack">
+      <div class="info-row"><span>今の版</span><strong>v${esc(cur)}</strong></div>
+      ${msg ? `<p class="note">${msg}</p>` : ''}
+      ${btn}
+      <p class="note">アプリは勝手には新しくなりません。更新は、自分で作った変更だと分かっているときだけ行ってください。身に覚えのない新しい版が出ていたら、更新せずにGitHubを確認してください。</p>
+    </div>`;
+  }
+  function swAsk(worker, msg, ms = 8000) {
+    return new Promise((resolve, reject) => {
+      const ch = new MessageChannel();
+      const t = setTimeout(() => reject(new Error('timeout')), ms);
+      ch.port1.onmessage = (e) => { clearTimeout(t); resolve(e.data); };
+      worker.postMessage(msg, [ch.port2]);
+    });
+  }
+  async function swRegistration() {
+    if (!('serviceWorker' in navigator)) return null;
+    try { return (await navigator.serviceWorker.getRegistration()) || null; } catch { return null; }
+  }
+  async function refreshUpdateStatus(quiet) {
+    const reg = await swRegistration();
+    if (!reg || !reg.active) { if (!quiet) state.upd.status = 'unsupported'; return; }
+    try {
+      const st = await swAsk(reg.active, { type: 'status' });
+      state.upd.approved = st.approved;
+      state.upd.available = st.available;
+      if (st.approved && st.available !== st.approved) state.upd.status = 'available';
+      else if (!quiet) state.upd.status = 'latest';
+    } catch { if (!quiet) state.upd.status = 'error'; }
+  }
+  async function waitForInstall(reg) {
+    for (let i = 0; i < 60; i++) {
+      if (!reg.installing && !reg.waiting) return;
+      await new Promise((r) => setTimeout(r, 500));
+    }
   }
 
   /* ================= 生成シート ================= */
@@ -1013,6 +1069,7 @@
   const actions = {
     tab(el) {
       const t = el.dataset.tab;
+      if (t === 'settings') refreshUpdateStatus(true).then(() => { if (state.view === 'main' && state.tab === 'settings') render(); });
       Object.assign(state, { filter: null, query: t === state.tab && state.view === 'main' ? state.query : '', expandedId: null, revealId: null });
       goMain(t);
     },
@@ -1134,6 +1191,28 @@
       state.notice = `${add.length}件を取り込みました${skipped ? `（重複${skipped}件はスキップ）` : ''}。取り込みに使ったCSVファイルは、パスワードがそのまま読めるので削除しておきましょう。`;
       Object.assign(state, { filter: null, query: '', expandedId: null });
       goMain('passwords');
+    },
+    async 'check-update'() {
+      state.upd.status = 'checking';
+      render();
+      const reg = await swRegistration();
+      if (!reg) { state.upd.status = 'unsupported'; render(); return; }
+      try {
+        await reg.update();
+        await waitForInstall(reg);
+        await refreshUpdateStatus(false);
+      } catch { state.upd.status = 'error'; }
+      if (state.view === 'main' && state.tab === 'settings') render();
+    },
+    async 'apply-update'() {
+      const reg = await swRegistration();
+      if (!reg || !reg.active) return;
+      state.upd.status = 'applying';
+      render();
+      try {
+        await swAsk(reg.active, { type: 'approve' });
+        location.reload();
+      } catch { state.upd.status = 'error'; render(); }
     },
     changepw() { state.view = 'changepw'; render(); },
     'cancel-import'() {

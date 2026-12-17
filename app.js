@@ -15,7 +15,7 @@
   const HIDDEN_LOCK_MS = 60 * 1000;
   const CLIPBOARD_CLEAR_MS = 30 * 1000;
   const BACKUP_REMIND_DAYS = 30;
-  const APP_VERSION = '3';
+  const APP_VERSION = '4';
 
   const enc = new TextEncoder();
   const dec = new TextDecoder();

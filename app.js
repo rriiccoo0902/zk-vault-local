@@ -15,7 +15,7 @@
   const HIDDEN_LOCK_MS = 60 * 1000;
   const CLIPBOARD_CLEAR_MS = 30 * 1000;
   const BACKUP_REMIND_DAYS = 30;
-  const APP_VERSION = '4';
+  const APP_VERSION = '5';
 
   const enc = new TextEncoder();
   const dec = new TextDecoder();
@@ -48,7 +48,7 @@
     info: '',
     notice: '',
     persisted: null,
-    gen: { mode: 'normal', lengths: { normal: 16, pron: 14, pin: 6 }, upper: true, lower: true, digits: true, symbols: false, noAmbiguous: true },
+    gen: { mode: 'normal', lengths: { normal: 16, pron: 14, pin: 6 }, upper: true, lower: true, digits: true, symbols: false, noAmbiguous: true, symbolSet: null },
     genValue: null,
     genHistory: [],
     genShowHistory: false,
@@ -195,6 +195,10 @@
   /* ================= パスワード生成 ================= */
   const CHARS = { upper: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', lower: 'abcdefghijklmnopqrstuvwxyz', digits: '0123456789', symbols: '!@#$%&*+-=?^_~' };
   const AMBIG = /[IOlo10]/g;
+  const ALL_SYMBOLS = '!@#$%^&*()_+-=[]{}|;:,.<>?~';
+  const COMMON_SYMBOLS = '!#$&_-:?';
+  const GEN_PREF_KEY = 'zkvault-gen';
+  const symbolsOf = (g) => [...ALL_SYMBOLS].filter((c) => (g.symbolSet ?? ALL_SYMBOLS).includes(c)).join('');
   function randInt(n) {
     const limit = Math.floor(0x100000000 / n) * n;
     const a = new Uint32Array(1);
@@ -205,7 +209,9 @@
     return arr;
   }
   function genNormal(g) {
-    const sets = ['upper', 'lower', 'digits', 'symbols'].filter((k) => g[k]).map((k) => (g.noAmbiguous ? CHARS[k].replace(AMBIG, '') : CHARS[k]));
+    const pool = { ...CHARS, symbols: symbolsOf(g) };
+    const sets = ['upper', 'lower', 'digits', 'symbols'].filter((k) => g[k])
+      .map((k) => (g.noAmbiguous ? pool[k].replace(AMBIG, '') : pool[k])).filter((x) => x.length);
     if (!sets.length) sets.push(CHARS.lower);
     const all = sets.join('');
     const len = Math.max(g.lengths.normal, sets.length);
@@ -224,7 +230,8 @@
     const arr = s.split('');
     if (g.upper) { const i = randInt(arr.length); arr[i] = arr[i].toUpperCase(); bits += Math.log2(arr.length); }
     if (g.digits) { arr.push(String(randInt(10)), String(randInt(10))); bits += Math.log2(100); }
-    if (g.symbols) { const sy = '!@#$%&*+-=?'; arr.splice(randInt(arr.length + 1), 0, sy[randInt(sy.length)]); bits += Math.log2(sy.length * arr.length); }
+    const sy = symbolsOf(g);
+    if (g.symbols && sy.length) { arr.splice(randInt(arr.length + 1), 0, sy[randInt(sy.length)]); bits += Math.log2(sy.length * arr.length); }
     return { value: arr.join(''), bits };
   }
   function genPin(g) {
@@ -861,14 +868,50 @@
         </div>
       </div>${hist}`;
   }
+  function symbolPicker() {
+    const g = state.gen;
+    if (!g.symbols) return '';
+    const on = symbolsOf(g);
+    const cells = [...ALL_SYMBOLS].map((c, i) => `<button class="sym ${on.includes(c) ? 'on' : ''}" data-sheet="sym" data-i="${i}" aria-pressed="${on.includes(c)}" aria-label="記号 ${esc(c)}">${esc(c)}</button>`).join('');
+    return `<div class="sym-box">
+      <div class="sym-presets">
+        <button class="sym-preset ${on === ALL_SYMBOLS ? 'on' : ''}" data-sheet="sym-all">すべて</button>
+        <button class="sym-preset ${on === symbolsOf({ symbolSet: COMMON_SYMBOLS }) ? 'on' : ''}" data-sheet="sym-common">よく使う記号だけ</button>
+      </div>
+      <div class="sym-grid">${cells}</div>
+      <div class="sym-foot"><span>サイトで使えない記号はタップで外す</span><strong>${on.length ? `${on.length}種類を使う` : '記号は入りません'}</strong></div>
+    </div>`;
+  }
+  function saveGenPrefs() {
+    try { localStorage.setItem(GEN_PREF_KEY, JSON.stringify(state.gen)); } catch { /* 保存できなくても動く */ }
+  }
+  function loadGenPrefs() {
+    try {
+      const v = JSON.parse(localStorage.getItem(GEN_PREF_KEY) || 'null');
+      if (!v || typeof v !== 'object') return;
+      const g = state.gen;
+      if (['normal', 'pron', 'pin'].includes(v.mode)) g.mode = v.mode;
+      for (const k of ['upper', 'lower', 'digits', 'symbols', 'noAmbiguous']) if (typeof v[k] === 'boolean') g[k] = v[k];
+      if (typeof v.symbolSet === 'string') g.symbolSet = [...ALL_SYMBOLS].filter((c) => v.symbolSet.includes(c)).join('');
+      if (v.lengths) for (const m of ['normal', 'pron', 'pin']) { const n = Number(v.lengths[m]); if (n >= 4 && n <= 64) g.lengths[m] = n; }
+    } catch { /* 無視 */ }
+  }
+  function rerenderSheetKeepScroll() {
+    const panel = sheetEl.querySelector('.sheet-panel');
+    const y = panel ? panel.scrollTop : 0;
+    sheetEl.classList.add('no-anim');
+    renderSheet();
+    const p2 = sheetEl.querySelector('.sheet-panel');
+    if (p2) p2.scrollTop = y;
+  }
   function renderSheet() {
     const g = state.gen;
     const modes = [['normal', 'lines', '通常'], ['pron', 'speak', '発音できる'], ['pin', 'hash', 'PIN']];
     const range = { normal: [6, 64], pron: [8, 32], pin: [4, 12] }[g.mode];
     const sw = (k, label, sub) => `<label class="switch-row in-list"><span>${label}${sub ? `<small>${sub}</small>` : ''}</span><input type="checkbox" class="switch" data-gen="${k}" ${g[k] ? 'checked' : ''}></label>`;
     const toggles = g.mode === 'normal'
-      ? sw('upper', '大文字 A–Z') + sw('lower', '小文字 a–z') + sw('digits', '数字 0–9') + sw('symbols', '記号 !@#$%') + sw('noAmbiguous', '見間違えやすい文字を除く', '大文字のI・O、小文字のl・o、数字の1・0を使わない')
-      : g.mode === 'pron' ? sw('upper', '大文字を1つ入れる') + sw('digits', '最後に数字を2つ付ける') + sw('symbols', '記号を1つ入れる') : '';
+      ? sw('upper', '大文字 A–Z') + sw('lower', '小文字 a–z') + sw('digits', '数字 0–9') + sw('symbols', '記号 !@#$%') + symbolPicker() + sw('noAmbiguous', '見間違えやすい文字を除く', '大文字のI・O、小文字のl・o、数字の1・0を使わない')
+      : g.mode === 'pron' ? sw('upper', '大文字を1つ入れる') + sw('digits', '最後に数字を2つ付ける') + sw('symbols', '記号を1つ入れる') + symbolPicker() : '';
     sheetEl.innerHTML = `<div class="sheet-backdrop" data-sheet="close"></div>
       <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="パスワードを作る">
         <div class="grabber"></div>
@@ -895,6 +938,7 @@
     readEditForm();
     state.genShowHistory = false;
     regen(false);
+    sheetEl.classList.remove('no-anim');
     renderSheet();
     sheetEl.hidden = false;
     document.body.classList.add('noscroll');
@@ -913,7 +957,20 @@
     else if (a === 'copy') copy(state.genValue.value, 'パスワード');
     else if (a === 'history') { state.genShowHistory = !state.genShowHistory; updateGenOut(); }
     else if (a === 'pick') { const v = state.genHistory[Number(el.dataset.index)]; if (v) { state.genValue = { value: v, bits: state.genValue.bits }; updateGenOut(); } }
-    else if (a === 'mode') { state.gen.mode = el.dataset.mode; regen(); renderSheet(); }
+    else if (a === 'mode') { state.gen.mode = el.dataset.mode; saveGenPrefs(); regen(); rerenderSheetKeepScroll(); }
+    else if (a === 'sym' || a === 'sym-all' || a === 'sym-common') {
+      const g = state.gen;
+      if (a === 'sym-all') g.symbolSet = ALL_SYMBOLS;
+      else if (a === 'sym-common') g.symbolSet = COMMON_SYMBOLS;
+      else {
+        const c = ALL_SYMBOLS[Number(el.dataset.i)];
+        const cur = symbolsOf(g);
+        g.symbolSet = cur.includes(c) ? cur.replace(c, '') : cur + c;
+      }
+      saveGenPrefs();
+      regen();
+      rerenderSheetKeepScroll();
+    }
     else if (a === 'use') {
       const input = document.getElementById('f-secret');
       if (input) {
@@ -932,13 +989,19 @@
     const el = ev.target;
     if (el.dataset.gen === 'length') {
       state.gen.lengths[state.gen.mode] = Number(el.value);
+      saveGenPrefs();
       document.getElementById('gen-len-label').textContent = `${el.value}文字`;
       regen(); updateGenOut();
     }
   });
   sheetEl.addEventListener('change', (ev) => {
     const k = ev.target.dataset.gen;
-    if (k && k !== 'length') { state.gen[k] = ev.target.checked; regen(); updateGenOut(); }
+    if (k && k !== 'length') {
+      state.gen[k] = ev.target.checked;
+      saveGenPrefs();
+      regen();
+      if (k === 'symbols') rerenderSheetKeepScroll(); else updateGenOut();
+    }
   });
 
   /* ================= ファイル読み込み ================= */
@@ -1271,6 +1334,7 @@
       app.innerHTML = '<main class="center"><p>保存領域を開けませんでした。プライベートブラウズを解除してお試しください。</p></main>';
       return;
     }
+    loadGenPrefs();
     state.view = state.record ? 'unlock' : 'setup';
     render();
     requestPersist();

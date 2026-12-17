@@ -375,6 +375,24 @@ p { margin: 0; }
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+#sheet.no-anim .sheet-panel, #sheet.no-anim .sheet-backdrop { animation: none; }
+
+/* 使う記号の選択 */
+.sym-box { padding: 4px 0 14px; display: flex; flex-direction: column; gap: 12px; }
+.sym-presets { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.sym-preset { border: 1.5px solid var(--line); background: var(--card); padding: 10px; border-radius: 14px; font-weight: 600; font-size: 14px; color: var(--muted); }
+.sym-preset.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.sym-grid { display: grid; grid-template-columns: repeat(9, 1fr); gap: 6px; }
+.sym {
+  aspect-ratio: 1 / 1.1; border-radius: 10px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 17px; font-weight: 700; display: grid; place-items: center; padding: 0;
+  border: 1.5px dashed #cfccc3; color: #a9a59b; background: var(--field);
+}
+.sym.on { border: 2px solid var(--accent); color: var(--accent); background: var(--card); }
+.sym-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13px; color: var(--muted); }
+.sym-foot strong { color: var(--accent); font-size: 15px; white-space: nowrap; }
+@media (prefers-color-scheme: dark) { .sym { border-color: #3a4565; color: #6b7690; } }
+
 /* 画面が低いとき（スマホのブラウザなど）はシートを詰める */
 @media (max-height: 760px) {
   .sheet-panel { gap: 10px; padding-top: 6px; }

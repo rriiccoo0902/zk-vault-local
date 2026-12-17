@@ -2,7 +2,7 @@
 // - アプリのファイルは「承認済み」の版だけを配る。新しい版は裏で取り込んでおき、
 //   設定画面で「更新する」を押すまで使わない。
 // - パスワードのデータはIndexedDB（別のDB）にあり、ここでは扱わない。
-const VERSION = '5';
+const VERSION = '6';
 const PREFIX = 'zkvault-';
 const NEW_CACHE = PREFIX + VERSION;
 const ASSETS = [

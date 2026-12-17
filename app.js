@@ -15,7 +15,7 @@
   const HIDDEN_LOCK_MS = 60 * 1000;
   const CLIPBOARD_CLEAR_MS = 30 * 1000;
   const BACKUP_REMIND_DAYS = 30;
-  const APP_VERSION = '5';
+  const APP_VERSION = '6';
 
   const enc = new TextEncoder();
   const dec = new TextDecoder();
@@ -28,6 +28,13 @@
     view: 'loading',          // setup | unlock | main | edit | io | csvmap | import | changepw
     tab: 'passwords',         // passwords | favorites | categories | tags | settings
     key: null,
+    dekRaw: null,
+    unlockedBy: null,
+    pendingRK: null,
+    rkFirst: false,
+    pendingPasskey: null,
+    confirmPkOff: false,
+    importMode: 'pw',
     record: null,
     entries: [],
     categories: [],
@@ -88,6 +95,8 @@
     lines: '<line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/>',
     speak: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>',
     hash: '<line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/>',
+    face: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M9 9v1M15 9v1M12 9v4h-1M9 16c1.5 1 4.5 1 6 0"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
     info: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
   };
   const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[n]}</svg>`;
@@ -123,6 +132,16 @@
     });
   }
 
+  async function dbDel(k) {
+    const db = await idb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).delete(k);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
   /* ================= 暗号 ================= */
   function toB64(buf) {
     const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -149,25 +168,126 @@
     const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(rec.iv) }, key, fromB64(rec.ct));
     return JSON.parse(dec.decode(pt));
   }
-  async function openRecord(password, rec) {
-    const key = await deriveKey(password, fromB64(rec.salt), rec.iter);
-    const data = await decryptData(key, rec);
-    return { key, data };
+  /* ---- データ鍵（DEK）と、それを開くための鍵（KEK） ----
+   * データは1本の「データ鍵」で暗号化し、そのデータ鍵を
+   * マスターパスワード／回復キー／Face ID（パスキー）のそれぞれで包んで保存する。 */
+  const randBytes = (n) => crypto.getRandomValues(new Uint8Array(n));
+  async function hkdfKey(bytes, salt, info) {
+    const base = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode(info) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   }
-  async function buildRecord(key, salt, iter, data, lastBackup) {
+  async function wrapDek(kek, raw) {
+    const iv = randBytes(12);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, kek, raw);
+    return { iv: toB64(iv), ct: toB64(ct) };
+  }
+  async function unwrapDek(kek, w) {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(w.iv) }, kek, fromB64(w.ct)));
+  }
+  const importDek = (raw) => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  async function masterWrap(pw, raw) {
+    const salt = randBytes(16);
+    const kek = await deriveKey(pw, salt, ITERATIONS);
+    return { salt: toB64(salt), iter: ITERATIONS, ...(await wrapDek(kek, raw)) };
+  }
+  const isLegacy = (rec) => !rec.wraps;
+  async function openDekWith(rec, how, secret) {
+    const w = rec.wraps && rec.wraps[how];
+    if (!w) throw new Error('none');
+    let kek;
+    if (how === 'master') kek = await deriveKey(secret, fromB64(w.salt), w.iter);
+    else if (how === 'recovery') kek = await hkdfKey(enc.encode(normRK(secret)), fromB64(w.salt), 'zkvault-recovery');
+    else kek = await hkdfKey(secret, fromB64(w.prfSalt), 'zkvault-passkey');
+    return unwrapDek(kek, w);
+  }
+  // 開く。古い形式（v1・v2）はマスターパスワードで開いたときに新しい形式へ移す
+  async function openRecord(rec, how, secret) {
+    if (isLegacy(rec)) {
+      if (how !== 'master') throw new Error('legacy');
+      const oldKey = await deriveKey(secret, fromB64(rec.salt), rec.iter);
+      const data = await decryptData(oldKey, rec);
+      const raw = randBytes(32);
+      const key = await importDek(raw);
+      const nrec = await buildRecord(key, { master: await masterWrap(secret, raw) }, data, rec.lastBackup);
+      return { raw, key, data, rec: nrec, migrated: true };
+    }
+    const raw = await openDekWith(rec, how, secret);
+    const key = await importDek(raw);
+    const data = await decryptData(key, rec);
+    return { raw, key, data, rec };
+  }
+  async function buildRecord(key, wraps, data, lastBackup) {
     const { iv, ct } = await encryptData(key, data);
-    return { app: 'zkvault-local', v: 2, salt: toB64(salt), iter, iv, ct, lastBackup: lastBackup || null };
+    return { app: 'zkvault-local', v: 3, wraps, iv, ct, lastBackup: lastBackup || null };
   }
   const vaultData = () => ({ entries: state.entries, categories: state.categories });
   async function persist() {
-    const rec = await buildRecord(state.key, fromB64(state.record.salt), state.record.iter, vaultData(), state.record.lastBackup);
+    const rec = await buildRecord(state.key, state.record.wraps, vaultData(), state.record.lastBackup);
     await dbSet(RECORD_KEY, rec);
     state.record = rec;
   }
-  function isValidRecord(r) {
-    return r && r.app === 'zkvault-local' && typeof r.salt === 'string' && typeof r.iv === 'string' &&
-      typeof r.ct === 'string' && Number.isInteger(r.iter) && r.iter >= 100000;
+  async function saveWraps(wraps, extra) {
+    state.record = { ...state.record, ...(extra || {}), wraps };
+    await persist();
   }
+  function isValidRecord(r) {
+    if (!r || r.app !== 'zkvault-local' || typeof r.iv !== 'string' || typeof r.ct !== 'string') return false;
+    if (r.wraps) { const m = r.wraps.master; return !!m && typeof m.salt === 'string' && Number.isInteger(m.iter) && m.iter >= 100000; }
+    return typeof r.salt === 'string' && Number.isInteger(r.iter) && r.iter >= 100000;
+  }
+
+  /* ---- 回復キー ---- */
+  const RK_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 見間違えやすいI・O・0・1は使わない
+  const newRecoveryKey = () => [...randBytes(24)].map((b) => RK_ABC[b & 31]).join('').match(/.{4}/g).join('-');
+  function normRK(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+  async function recoveryWrap(rk, raw) {
+    const salt = randBytes(16);
+    const kek = await hkdfKey(enc.encode(normRK(rk)), salt, 'zkvault-recovery');
+    return { salt: toB64(salt), createdAt: Date.now(), ...(await wrapDek(kek, raw)) };
+  }
+
+  /* ---- Face ID（パスキーのPRF拡張） ---- */
+  const passkeySupported = () => !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
+  async function passkeyPrf(credId, prfSalt) {
+    const a = await navigator.credentials.get({ publicKey: {
+      challenge: randBytes(32), rpId: location.hostname, userVerification: 'required', timeout: 120000,
+      allowCredentials: [{ type: 'public-key', id: fromB64(credId) }],
+      extensions: { prf: { eval: { first: fromB64(prfSalt) } } },
+    } });
+    const r = a.getClientExtensionResults();
+    const out = r && r.prf && r.prf.results && r.prf.results.first;
+    if (!out) throw Object.assign(new Error('noprf'), { code: 'noprf' });
+    return new Uint8Array(out);
+  }
+  async function passkeyCreate() {
+    const prfSalt = randBytes(32);
+    const cred = await navigator.credentials.create({ publicKey: {
+      rp: { name: 'ZK Vault', id: location.hostname },
+      user: { id: randBytes(16), name: 'ZK Vault', displayName: 'ZK Vault' },
+      challenge: randBytes(32),
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'required', userVerification: 'required' },
+      timeout: 120000,
+      extensions: { prf: { eval: { first: prfSalt } } },
+    } });
+    const r = cred.getClientExtensionResults();
+    if (!r || !r.prf || r.prf.enabled === false) throw Object.assign(new Error('noprf'), { code: 'noprf' });
+    const out = r.prf.results && r.prf.results.first;
+    return { credId: toB64(new Uint8Array(cred.rawId)), prfSalt: toB64(prfSalt), out: out ? new Uint8Array(out) : null };
+  }
+  async function passkeyWrap(p, out, raw) {
+    const kek = await hkdfKey(out, fromB64(p.prfSalt), 'zkvault-passkey');
+    return { credId: p.credId, prfSalt: p.prfSalt, createdAt: Date.now(), ...(await wrapDek(kek, raw)) };
+  }
+  function passkeyErrorText(e) {
+    const n = e && (e.code || e.name);
+    if (n === 'noprf') return 'このブラウザでは、Face IDでの暗号化に対応していません。iOS 18.4以降のSafariでお試しください。';
+    if (n === 'NotAllowedError') return 'Face IDがキャンセルされたか、時間切れになりました。';
+    if (n === 'InvalidStateError') return 'この端末にはすでにZK Vaultのパスキーがあります。「パスワード」アプリで古いものを削除してからお試しください。';
+    if (n === 'SecurityError') return 'このページではパスキーを使えません（HTTPSで開いているか確認してください）。';
+    return 'Face IDの処理に失敗しました。';
+  }
+
   // 古い版のデータも読めるように補う
   function normalizeEntry(e) {
     return {
@@ -298,7 +418,9 @@
   function fail(msg) { state.error = msg; render(); }
   function lock(msg) {
     closeSheet();
+    if (state.dekRaw) state.dekRaw.fill(0);
     Object.assign(state, {
+      dekRaw: null, unlockedBy: null, pendingRK: null, rkFirst: false, pendingPasskey: null, confirmPkOff: false,
       key: null, entries: [], categories: [], draft: null, query: '', filter: null, expandedId: null, revealId: null,
       confirmDelete: false, confirmCat: null, csv: null, genHistory: [], genValue: null, notice: '',
       view: 'unlock', tab: 'passwords', error: '', info: msg || '',
@@ -454,11 +576,16 @@
       <div class="logo"><img src="icon-192.png" alt=""></div>
       <h1 class="title">ZK Vault</h1>
       ${state.info ? `<p class="info">${esc(state.info)}</p>` : ''}
+      ${hasWrap('passkey') ? `<button class="primary big" data-action="passkey-unlock">${icon('face')}Face IDで開く</button><p class="or">またはマスターパスワードで開く</p>` : ''}
       <form data-form="unlock" class="card stack">
-        <label class="fl">マスターパスワード<input type="password" name="pw" autocomplete="current-password" required autofocus></label>
+        <label class="fl">マスターパスワード<input type="password" name="pw" autocomplete="current-password" required ${hasWrap('passkey') ? '' : 'autofocus'}></label>
         ${errorHtml()}
-        <button class="primary" type="submit">ロック解除</button>
+        <button class="${hasWrap('passkey') ? 'secondary' : 'primary'}" type="submit">ロック解除</button>
       </form>
+      <div class="unlock-links">
+        <button class="link" data-action="go-recover">マスターパスワードを忘れた</button>
+        <button class="link danger-link" data-action="go-reset">初期化する</button>
+      </div>
     </main>`;
   }
 
@@ -595,6 +722,8 @@
     const row = (action, ic, label, sub, extra = '') => `<li class="nav-row"><button class="nav-main" data-action="${action}" ${extra}>${icon(ic, 'muted')}<span class="nav-label">${label}${sub ? `<small>${sub}</small>` : ''}</span>${icon('right', 'chev')}</button></li>`;
     return `${bigHeader('設定')}
       <main class="content stack">
+        ${state.pendingPasskey ? `<div class="notice">${icon('face')}<p>Face IDの登録を仕上げるため、もう一度確認してください。</p><button class="secondary" data-action="passkey-finish">確認する</button></div>` : ''}
+        ${!hasWrap('recovery') ? `<button class="banner" data-action="recovery-new">${icon('shield')}<span><strong>回復キーが未設定です</strong><small>マスターパスワードを忘れたときに必要です。タップして作る</small></span>${icon('right', 'chev')}</button>` : ''}
         <p class="section-label">データ</p>
         <ul class="group">
           ${row('open-io', 'share', 'インポート・エクスポート', `最後のバックアップ：${state.record && state.record.lastBackup ? `${days}日前` : 'まだありません'}`, 'data-io="export"')}
@@ -602,6 +731,9 @@
         <p class="section-label">セキュリティ</p>
         <ul class="group">
           ${row('changepw', 'key', 'マスターパスワードを変更', '')}
+          ${row(hasWrap('passkey') ? 'passkey-off' : 'passkey-on', 'face', 'Face IDで開く',
+            hasWrap('passkey') ? (state.confirmPkOff ? 'もう一度タップするとオフにします' : 'オン（タップでオフ）') : 'オフ（タップで設定）')}
+          ${row('recovery-new', 'shield', '回復キー', hasWrap('recovery') ? `設定済み（${fmtDate(state.record.wraps.recovery.createdAt)}）・タップで作り直す` : '<span class="danger-text-inline">未設定</span>・タップで作る')}
           ${row('lock', 'lock', '今すぐロック', '5分操作なし／1分以上離れると自動でロック')}
         </ul>
         <p class="section-label">アプリの更新</p>
@@ -613,6 +745,7 @@
           <div class="info-row"><span>保存場所</span><strong>この端末の中だけ</strong></div>
         </div>
         <p class="note">コピーした内容は30秒後に消去を試みます（端末によっては消えません）。</p>
+        <ul class="group"><li class="nav-row"><button class="nav-main" data-action="go-reset">${icon('trash', 'danger-ic')}<span class="nav-label danger-text-inline">この端末のデータを初期化</span>${icon('right', 'chev')}</button></li></ul>
       </main>${tabbar()}`;
   }
 
@@ -749,10 +882,10 @@
     return `${bar(`<button class="link" data-action="tab" data-tab="settings">キャンセル</button>`, 'マスターパスワード変更', '')}
       <main class="content">
         <form data-form="changepw" class="card stack">
-          <label class="fl">現在のマスターパスワード<input type="password" name="cur" autocomplete="current-password" required></label>
+          ${state.unlockedBy === 'master' ? '<label class="fl">現在のマスターパスワード<input type="password" name="cur" autocomplete="current-password" required></label>' : '<p class="note">Face IDまたは回復キーで開いているので、現在のマスターパスワードは不要です。</p>'}
           <label class="fl">新しいマスターパスワード（${MIN_MASTER_LEN}文字以上）<input type="password" name="pw" autocomplete="new-password" required></label>
           <label class="fl">もう一度入力<input type="password" name="pw2" autocomplete="new-password" required></label>
-          <p class="note">変更後は、古いバックアップは古いマスターパスワードでしか開けません。変更したら新しくバックアップを書き出してください。</p>
+          <p class="note">前に書き出したバックアップは、前のマスターパスワードか回復キーで開けます。変更したら、新しくバックアップを書き出してください。</p>
           ${errorHtml()}
           <button class="primary" type="submit">変更する</button>
         </form>
@@ -764,10 +897,87 @@
         <form data-form="importpw" class="card stack">
           <p>ファイル：${esc(state.pendingImportName)}</p>
           ${state.record ? '<p class="warn">復元すると、この端末の今のデータはバックアップの内容に置き換わります。</p>' : ''}
-          <label class="fl">バックアップを作ったときのマスターパスワード<input type="password" name="pw" autocomplete="current-password" required></label>
-          <p class="note">復元後は、このパスワードがマスターパスワードになります。</p>
+          ${state.importMode === 'rk'
+            ? '<label class="fl">回復キー<input name="pw" class="mono rk-input" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" required></label><p class="note">回復キーで開いたあと、新しいマスターパスワードを決めます。</p>'
+            : '<label class="fl">バックアップを作ったときのマスターパスワード<input type="password" name="pw" autocomplete="current-password" required></label><p class="note">復元後は、このパスワードがマスターパスワードになります。</p>'}
+          <button type="button" class="link" data-action="import-mode">${state.importMode === 'rk' ? 'マスターパスワードで開く' : 'マスターパスワードを忘れた（回復キーで開く）'}</button>
           ${errorHtml()}
           <button class="primary" type="submit">復元する</button>
+        </form>
+      </main>`;
+  }
+
+  /* ---------- 回復・初期化 ---------- */
+  function hasWrap(k) { return !!(state.record && state.record.wraps && state.record.wraps[k]); }
+  function viewRecover() {
+    const back = `<button class="link" data-action="back-unlock">キャンセル</button>`;
+    if (!hasWrap('recovery')) {
+      return `${bar(back, 'マスターパスワードを忘れた', '')}
+        <main class="content stack">
+          <div class="card stack">
+            <p>回復キーが設定されていないため、マスターパスワードなしでは開けません。</p>
+            ${hasWrap('passkey') ? '<p><strong>Face IDで開けます。</strong>ロック画面の「Face IDで開く」で開いてから、設定 →「マスターパスワードを変更」で新しく決め直してください。</p>' : ''}
+            <p class="note">思い出せない場合は、初期化して最初からやり直すしかありません。バックアップがあれば、そのときのマスターパスワードで復元できます。</p>
+          </div>
+          <button class="secondary" data-action="back-unlock">ロック画面に戻る</button>
+          <button class="link danger-link center-link" data-action="go-reset">初期化する</button>
+        </main>`;
+    }
+    return `${bar(back, 'マスターパスワードを忘れた', '')}
+      <main class="content">
+        <form data-form="recover" class="card stack">
+          <p>紙に書き写した<strong>回復キー</strong>を入力してください。開いたあと、新しいマスターパスワードを決めます。</p>
+          <label class="fl">回復キー<input name="rk" class="mono rk-input" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" required></label>
+          <p class="note">ハイフンや大文字・小文字は気にしなくて大丈夫です。</p>
+          ${errorHtml()}
+          <button class="primary" type="submit">回復キーで開く</button>
+        </form>
+      </main>`;
+  }
+  function viewNewMaster() {
+    return `${bar('', '新しいマスターパスワード', '')}
+      <main class="content">
+        <form data-form="newmaster" class="card stack">
+          <p>開けました。新しいマスターパスワードを決めてください。</p>
+          <label class="fl">新しいマスターパスワード（${MIN_MASTER_LEN}文字以上）<input type="password" name="pw" autocomplete="new-password" required autofocus></label>
+          <label class="fl">もう一度入力<input type="password" name="pw2" autocomplete="new-password" required></label>
+          <p class="note">回復キーとFace IDの設定はそのまま使えます。</p>
+          ${errorHtml()}
+          <button class="primary" type="submit">設定する</button>
+        </form>
+      </main>`;
+  }
+  function viewRkShow() {
+    const groups = state.pendingRK.split('-').map((g) => `<span>${esc(g)}</span>`).join('');
+    return `${bar(state.rkFirst ? '' : `<button class="link" data-action="tab" data-tab="settings">キャンセル</button>`, '回復キー', '')}
+      <main class="content stack">
+        <div class="notice plain">${icon('shield')}<p>マスターパスワードを忘れたときに、これで開けます。<strong>この画面でしか表示されません。</strong></p></div>
+        <div class="card rk-box mono" aria-label="回復キー">${groups}</div>
+        <ul class="rk-tips">
+          <li><strong>紙に書き写して</strong>、家の安全な場所に保管してください。</li>
+          <li>スクリーンショットやメモアプリには残さないでください。スマホを盗まれたときに一緒に見られてしまいます。</li>
+          <li>この回復キーがあれば、マスターパスワードなしで全部開けます。人に見せないでください。</li>
+          ${hasWrap('recovery') ? '<li>新しく作ると、前の回復キーはこの端末では使えなくなります（前に書き出したバックアップは、前の回復キーでも開けます）。</li>' : ''}
+        </ul>
+        <form data-form="rk-confirm" class="card stack">
+          <label class="fl"><span>確認のため、書き写した回復キーの<strong>最後の4文字</strong>を入力</span><input name="last" class="mono" maxlength="4" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" required></label>
+          ${errorHtml()}
+          <button class="primary" type="submit">書き写したので保存する</button>
+        </form>
+        ${state.rkFirst ? '<button class="link center-link" data-action="rk-later">あとで設定する</button>' : ''}
+      </main>`;
+  }
+  function viewReset() {
+    const back = state.key ? `<button class="link" data-action="tab" data-tab="settings">キャンセル</button>` : `<button class="link" data-action="back-unlock">キャンセル</button>`;
+    return `${bar(back, '初期化', '')}
+      <main class="content">
+        <form data-form="reset" class="card stack">
+          <p class="warn">この端末に保存したパスワードが<strong>すべて消えます</strong>。元に戻せません。</p>
+          <p class="note">バックアップファイルがあれば、そのときのマスターパスワードか回復キーで、あとから復元できます。</p>
+          <label class="fl">確認のため「削除」と入力<input name="confirm" autocomplete="off" required></label>
+          ${hasWrap('passkey') ? '<p class="note">Face ID用のパスキーはiPhoneの「パスワード」アプリに残ります。不要なら「パスワード」アプリで「ZK Vault」を削除してください。</p>' : ''}
+          ${errorHtml()}
+          <button class="danger-solid" type="submit">すべて消して初期化する</button>
         </form>
       </main>`;
   }
@@ -783,6 +993,10 @@
       case 'csvmap': html = viewCsvMap(); break;
       case 'import': html = viewImport(); break;
       case 'changepw': html = viewChangePw(); break;
+      case 'recover': html = viewRecover(); break;
+      case 'newmaster': html = viewNewMaster(); break;
+      case 'rk-show': html = viewRkShow(); break;
+      case 'reset': html = viewReset(); break;
       case 'main':
         html = state.tab === 'categories' ? viewCategories() : state.tab === 'tags' ? viewTags() : state.tab === 'settings' ? viewSettings() : viewList();
         break;
@@ -1037,6 +1251,24 @@
     }
   });
 
+  /* ================= 解除のあと ================= */
+  function startRecoverySetup(first) {
+    state.pendingRK = newRecoveryKey();
+    state.rkFirst = !!first;
+    state.view = 'rk-show';
+  }
+  async function finishUnlock(res, how) {
+    if (res.migrated) await dbSet(RECORD_KEY, res.rec);
+    loadData(res.data);
+    Object.assign(state, { key: res.key, dekRaw: res.raw, record: res.rec, unlockedBy: how, view: 'main', tab: 'passwords', info: '', query: '' });
+    if (!hasWrap('recovery')) startRecoverySetup(true);
+  }
+  async function savePasskey(p, out) {
+    await saveWraps({ ...state.record.wraps, passkey: await passkeyWrap(p, out, state.dekRaw) });
+    state.pendingPasskey = null;
+    toast('Face IDで開けるようにしました');
+  }
+
   /* ================= フォーム ================= */
   const forms = {
     async setup(fd, form) {
@@ -1044,23 +1276,58 @@
       if (pw.length < MIN_MASTER_LEN) return fail(`${MIN_MASTER_LEN}文字以上にしてください`);
       if (pw !== fd.get('pw2')) return fail('2回の入力が一致しません');
       await withBusy(form, async () => {
-        const salt = crypto.getRandomValues(new Uint8Array(16));
-        const key = await deriveKey(pw, salt, ITERATIONS);
-        const rec = await buildRecord(key, salt, ITERATIONS, { entries: [], categories: [] }, null);
+        const raw = randBytes(32);
+        const key = await importDek(raw);
+        const rec = await buildRecord(key, { master: await masterWrap(pw, raw) }, { entries: [], categories: [] }, null);
         await dbSet(RECORD_KEY, rec);
-        Object.assign(state, { key, record: rec, entries: [], categories: [], view: 'main', tab: 'passwords' });
+        Object.assign(state, { key, dekRaw: raw, record: rec, entries: [], categories: [], unlockedBy: 'master', tab: 'passwords' });
+        startRecoverySetup(true);
         requestPersist();
       });
     },
     async unlock(fd, form) {
       await withBusy(form, async () => {
-        try {
-          const { key, data } = await openRecord(fd.get('pw'), state.record);
-          loadData(data);
-          Object.assign(state, { key, view: 'main', tab: 'passwords', info: '', query: '' });
-        } catch {
-          state.error = 'マスターパスワードが違います';
-        }
+        let res;
+        try { res = await openRecord(state.record, 'master', fd.get('pw')); } catch { state.error = 'マスターパスワードが違います'; return; }
+        await finishUnlock(res, 'master');
+      });
+    },
+    async recover(fd, form) {
+      await withBusy(form, async () => {
+        let res;
+        try { res = await openRecord(state.record, 'recovery', fd.get('rk')); } catch { state.error = '回復キーが違います。書き写した内容を確かめてください'; return; }
+        loadData(res.data);
+        Object.assign(state, { key: res.key, dekRaw: res.raw, record: res.rec, unlockedBy: 'recovery', view: 'newmaster', info: '' });
+      });
+    },
+    async newmaster(fd, form) {
+      const pw = fd.get('pw');
+      if (pw.length < MIN_MASTER_LEN) return fail(`${MIN_MASTER_LEN}文字以上にしてください`);
+      if (pw !== fd.get('pw2')) return fail('2回の入力が一致しません');
+      await withBusy(form, async () => {
+        await saveWraps({ ...state.record.wraps, master: await masterWrap(pw, state.dekRaw) }, { lastBackup: null });
+        Object.assign(state, { view: 'main', tab: 'passwords', unlockedBy: 'master', query: '' });
+        toast('新しいマスターパスワードを設定しました');
+      });
+    },
+    async 'rk-confirm'(fd, form) {
+      const rk = state.pendingRK;
+      if (!rk) return;
+      if (normRK(fd.get('last')) !== normRK(rk).slice(-4)) return fail('最後の4文字が違います。書き写した内容を確かめてください');
+      await withBusy(form, async () => {
+        await saveWraps({ ...state.record.wraps, recovery: await recoveryWrap(rk, state.dekRaw) });
+        const first = state.rkFirst;
+        Object.assign(state, { pendingRK: null, rkFirst: false, view: 'main', tab: first ? 'passwords' : 'settings' });
+        toast('回復キーを保存しました。バックアップも書き出しておきましょう');
+      });
+    },
+    async reset(fd, form) {
+      if (String(fd.get('confirm') || '').trim() !== '削除') return fail('「削除」と入力してください');
+      await withBusy(form, async () => {
+        await dbDel(RECORD_KEY);
+        if (state.dekRaw) state.dekRaw.fill(0);
+        Object.assign(state, { key: null, dekRaw: null, record: null, entries: [], categories: [], unlockedBy: null, view: 'setup', tab: 'passwords', info: '' });
+        toast('初期化しました');
       });
     },
     async edit(fd, form) {
@@ -1097,25 +1364,28 @@
       if (pw.length < MIN_MASTER_LEN) return fail(`${MIN_MASTER_LEN}文字以上にしてください`);
       if (pw !== fd.get('pw2')) return fail('新しいパスワードの2回の入力が一致しません');
       await withBusy(form, async () => {
-        try { await openRecord(fd.get('cur'), state.record); } catch { state.error = '現在のマスターパスワードが違います'; return; }
-        const salt = crypto.getRandomValues(new Uint8Array(16));
-        const key = await deriveKey(pw, salt, ITERATIONS);
-        const rec = await buildRecord(key, salt, ITERATIONS, vaultData(), null);
-        await dbSet(RECORD_KEY, rec);
-        Object.assign(state, { key, record: rec, view: 'main', tab: 'settings' });
+        if (state.unlockedBy === 'master') {
+          try { await openDekWith(state.record, 'master', fd.get('cur')); } catch { state.error = '現在のマスターパスワードが違います'; return; }
+        }
+        await saveWraps({ ...state.record.wraps, master: await masterWrap(pw, state.dekRaw) }, { lastBackup: null });
+        Object.assign(state, { view: 'main', tab: 'settings', unlockedBy: 'master' });
         toast('変更しました。新しくバックアップを書き出してください');
       });
     },
     async importpw(fd, form) {
+      const how = state.importMode === 'rk' ? 'recovery' : 'master';
       await withBusy(form, async () => {
         let res;
-        try { res = await openRecord(fd.get('pw'), state.pendingImport); } catch { state.error = 'パスワードが違うか、ファイルが壊れています'; return; }
-        const rec = { ...state.pendingImport };
-        await dbSet(RECORD_KEY, rec);
+        try { res = await openRecord(state.pendingImport, how, fd.get('pw')); }
+        catch { state.error = how === 'recovery' ? '回復キーが違うか、このバックアップには回復キーがありません' : 'パスワードが違うか、ファイルが壊れています'; return; }
+        await dbSet(RECORD_KEY, res.rec);
+        if (state.dekRaw) state.dekRaw.fill(0);
         loadData(res.data);
-        Object.assign(state, { key: res.key, record: rec, pendingImport: null, pendingImportName: '', view: 'main', tab: 'passwords', query: '', filter: null });
+        Object.assign(state, { key: res.key, dekRaw: res.raw, record: res.rec, unlockedBy: how, pendingImport: null, pendingImportName: '', importMode: 'pw', view: 'main', tab: 'passwords', query: '', filter: null });
         requestPersist();
         toast(`${state.entries.length}件を復元しました`);
+        if (how === 'recovery') state.view = 'newmaster';
+        else if (!hasWrap('recovery')) startRecoverySetup(true);
       });
     },
   };
@@ -1278,8 +1548,56 @@
       } catch { state.upd.status = 'error'; render(); }
     },
     changepw() { state.view = 'changepw'; render(); },
+    async 'passkey-unlock'(el) {
+      const w = state.record && state.record.wraps && state.record.wraps.passkey;
+      if (!w) return;
+      el.disabled = true;
+      state.error = '';
+      try {
+        const out = await passkeyPrf(w.credId, w.prfSalt);
+        const res = await openRecord(state.record, 'passkey', out);
+        await finishUnlock(res, 'passkey');
+      } catch (e) {
+        state.error = e && e.name === 'NotAllowedError' ? 'Face IDがキャンセルされました。' : 'Face IDで開けませんでした。マスターパスワードで開いてください。';
+      }
+      render();
+    },
+    async 'passkey-on'() {
+      if (!passkeySupported()) { toast('このブラウザはFace IDに対応していません'); return; }
+      try {
+        const p = await passkeyCreate();
+        if (p.out) await savePasskey(p, p.out);
+        else { state.pendingPasskey = { credId: p.credId, prfSalt: p.prfSalt }; toast('もう一度Face IDで確認してください'); }
+      } catch (e) { toast(passkeyErrorText(e)); }
+      render();
+    },
+    async 'passkey-finish'() {
+      const p = state.pendingPasskey;
+      if (!p) return;
+      try { await savePasskey(p, await passkeyPrf(p.credId, p.prfSalt)); } catch (e) { toast(passkeyErrorText(e)); }
+      render();
+    },
+    async 'passkey-off'() {
+      if (!state.confirmPkOff) { state.confirmPkOff = true; render(); return; }
+      const wraps = { ...state.record.wraps };
+      delete wraps.passkey;
+      try { await saveWraps(wraps); } catch { toast('変更できませんでした'); }
+      state.confirmPkOff = false;
+      toast('Face IDをオフにしました。「パスワード」アプリのZK Vaultのパスキーは削除して大丈夫です');
+      render();
+    },
+    'recovery-new'() { startRecoverySetup(false); render(); window.scrollTo(0, 0); },
+    'rk-later'() {
+      Object.assign(state, { pendingRK: null, rkFirst: false, view: 'main', tab: 'passwords' });
+      toast('回復キーはあとで設定 →「回復キー」から作れます');
+      render();
+    },
+    'go-recover'() { state.view = 'recover'; render(); },
+    'go-reset'() { state.view = 'reset'; render(); window.scrollTo(0, 0); },
+    'back-unlock'() { state.view = state.record ? 'unlock' : 'setup'; render(); },
+    'import-mode'() { state.importMode = state.importMode === 'rk' ? 'pw' : 'rk'; render(); },
     'cancel-import'() {
-      Object.assign(state, { pendingImport: null, pendingImportName: '' });
+      Object.assign(state, { pendingImport: null, pendingImportName: '', importMode: 'pw' });
       if (state.key) { state.view = 'io'; state.ioTab = 'import'; } else state.view = state.record ? 'unlock' : 'setup';
       render();
     },
@@ -1292,6 +1610,7 @@
     ev.preventDefault();
     if (!['toggle-input', 'copy', 'reveal', 'expand', 'open-gen'].includes(el.dataset.action)) state.error = '';
     if (el.dataset.action !== 'del-cat') state.confirmCat = null;
+    if (el.dataset.action !== 'passkey-off') state.confirmPkOff = false;
     fn(el);
   });
   app.addEventListener('input', (ev) => {
